@@ -423,48 +423,87 @@ def clean_channel_name(name):
     
     return name
 
-def contains_domain(text):
-    # 域名正则表达式模式
-    domain_pattern = r'(?:[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}'
-    match = re.search(domain_pattern, text)
+IPTV_API_PATH = "/iptv/live/1000.json?key=txiptv"
+PRIVATE_IP_PREFIXES = (
+    "10.",
+    "127.",
+    "192.168.",
+    "169.254.",
+)
 
-    return bool(match)
-    
+
+def is_private_hostname(hostname: Optional[str]) -> bool:
+    """判断主机名是否为内网/本地地址（这类流在 GitHub Actions 上不可达）"""
+    if not hostname:
+        return True
+    if hostname == "localhost":
+        return True
+    if hostname.startswith(PRIVATE_IP_PREFIXES):
+        return True
+    # 172.16.0.0 – 172.31.255.255
+    if hostname.startswith("172."):
+        parts = hostname.split(".")
+        if len(parts) >= 2 and parts[1].isdigit() and 16 <= int(parts[1]) <= 31:
+            return True
+    return False
+
+
+def contains_domain(url: str) -> bool:
+    """只根据 hostname 判断是否为域名，避免把路径里的 .json 误判成域名"""
+    hostname = urlparse(url).hostname or ""
+    domain_pattern = r'(?:[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$'
+    return bool(re.fullmatch(domain_pattern, hostname))
+
+
+def normalize_iptv_api_url(url: str) -> Optional[str]:
+    """规范化 IPTV 接口 URL，修复历史缓存里路径被二次拼接的问题"""
+    if not url:
+        return None
+    url = url.strip()
+    parsed = urlparse(url)
+    if not parsed.scheme or not parsed.hostname:
+        return None
+    if is_private_hostname(parsed.hostname):
+        return None
+    port_str = f":{parsed.port}" if parsed.port else ""
+    return f"{parsed.scheme}://{parsed.hostname}{port_str}{IPTV_API_PATH}"
+
+
 async def modify_urls(url):
     """使用urllib.parse解析URL并生成修改后的URL列表 - 优化版本"""
     modified_urls = []
-    ip_end = "/iptv/live/1000.json?key=txiptv"
+    normalized = normalize_iptv_api_url(url)
+    if not normalized:
+        return modified_urls
 
+    parsed_url = urlparse(url if "://" in url else normalized)
+    hostname = parsed_url.hostname or urlparse(normalized).hostname
+    if not hostname:
+        return modified_urls
+
+    # 已是完整接口地址（含历史二次拼接）时，只返回规范化后的单一 URL
     if "/iptv/live/1000.json" in url:
-        return [url]
-    
+        return [normalized]
+
     if contains_domain(url):
-        modified_url = f"{url}{ip_end}"
-        modified_urls.append(modified_url)
-        return modified_urls
-        
-    parsed_url = urlparse(url)
-    if not parsed_url.hostname:
-        return modified_urls
-    # 获取IP地址的前三段
-    ip_parts = parsed_url.hostname.split('.')
+        return [normalized]
+
+    ip_parts = hostname.split('.')
     if len(ip_parts) != 4:
-        return modified_urls
-    
-    # 只保留原始IP和一个备用IP，大幅减少URL变体数量
+        return [normalized]
+
     base_ip = '.'.join(ip_parts[:3])
     port_str = f":{parsed_url.port}" if parsed_url.port else ""
-    
-    # 1. 添加原始IP
-    original_ip = parsed_url.hostname
-    original_url = f"{parsed_url.scheme}://{original_ip}{port_str}{ip_end}"
+    scheme = parsed_url.scheme or "http"
+
+    original_url = f"{scheme}://{hostname}{port_str}{IPTV_API_PATH}"
     modified_urls.append(original_url)
-    
+
     for i in range(1, 254):
         modified_ip = f"{base_ip}.{i}"
-        modified_url = f"{parsed_url.scheme}://{modified_ip}{port_str}{ip_end}"
+        modified_url = f"{scheme}://{modified_ip}{port_str}{IPTV_API_PATH}"
         modified_urls.append(modified_url)
-    
+
     return modified_urls
 
 async def is_url_accessible(session, url, semaphore, timeout_total=5, headers=None):
@@ -521,7 +560,7 @@ async def fetch_json(session, url, semaphore):
 
             timeout = aiohttp.ClientTimeout(total=5)  # 按规范设置5秒超时
             async with session.get(url, timeout=timeout) as response:
-                json_data = await response.json()
+                json_data = await response.json(content_type=None)
                 results = []
                 try:
                     for item in json_data.get('data', []):
@@ -539,6 +578,10 @@ async def fetch_json(session, url, semaphore):
                             else:
                                 urld = f"{url_x}{urlx}"
 
+                            # 跳过内网流地址，避免把不可达频道计入检测
+                            if is_private_hostname(urlparse(urld).hostname):
+                                continue
+
                             name = clean_channel_name(name)
                             results.append(f"{name},{urld}")
                             
@@ -551,6 +594,63 @@ async def fetch_json(session, url, semaphore):
             logger.debug(f"处理JSON时发生异常: {url}, 错误: {str(e)}")
             return []
 
+
+async def probe_channel_playable(session, channel_url: str, timeout_total: float = 8) -> bool:
+    """抽样探测频道流是否真正可播（接口存活但 /tsfile 404 的僵尸源会在这里被剔除）"""
+    try:
+        timeout = aiohttp.ClientTimeout(total=timeout_total)
+        headers = {"Range": "bytes=0-2047"}
+        async with session.get(channel_url, timeout=timeout, headers=headers) as response:
+            if response.status not in (200, 206):
+                return False
+            lower_url = channel_url.lower()
+            if lower_url.endswith((".m3u", ".m3u8")):
+                text = await response.text()
+                return any(line.strip() and not line.strip().startswith("#") for line in text.splitlines())
+            chunk = await response.content.read(512)
+            return len(chunk) > 0
+    except Exception:
+        return False
+
+
+async def filter_playable_api_urls(session, api_urls, semaphore, sample_timeout: float = 8):
+    """
+    过滤出真正可用的 IPTV 接口：
+    1) 能解析出公网频道
+    2) 至少一个抽样频道流可播
+    避免“JSON 200 但流全 404/外网超时”的僵尸源污染缓存
+    """
+    async def evaluate(api_url: str):
+        channels = await fetch_json(session, api_url, semaphore)
+        if not channels:
+            logger.info(f"剔除空频道列表接口: {api_url}")
+            return None, []
+
+        sample = channels[0].split(",", 1)
+        if len(sample) != 2:
+            return None, []
+        sample_url = sample[1]
+        ok = await probe_channel_playable(session, sample_url, timeout_total=sample_timeout)
+        if not ok:
+            logger.info(f"剔除僵尸接口(抽样流不可播): {api_url} -> {sample_url}")
+            return None, []
+
+        normalized = normalize_iptv_api_url(api_url) or api_url
+        logger.info(f"保留可用接口: {normalized} (频道 {len(channels)} 个)")
+        return normalized, channels
+
+    evaluations = await asyncio.gather(*(evaluate(url) for url in api_urls))
+    playable = []
+    channel_bucket = []
+    for api_url, channels in evaluations:
+        if not api_url:
+            continue
+        playable.append(api_url)
+        channel_bucket.extend(channels)
+
+    dedup_playable = list(dict.fromkeys(playable))
+    return dedup_playable, channel_bucket
+
 async def main():
     start_time = time.time()  # 记录开始时间
     logger.info("脚本开始执行...")
@@ -562,13 +662,18 @@ async def main():
     all_results = []
     total_count = 0  # 初始化总频道数为0
     
-    # 读取缓存的有效URL
+    # 读取缓存的有效URL，并规范化历史二次拼接
     cached_valid_urls = []
     if os.path.exists("valid_ips.json"):
         try:
             with open("valid_ips.json", "r", encoding="utf-8") as f:
-                cached_valid_urls = json.load(f)
-            logger.info(f"读取到上次缓存的 {len(cached_valid_urls)} 个有效URL")
+                raw_cached = json.load(f)
+            for item in raw_cached:
+                normalized = normalize_iptv_api_url(item)
+                if normalized:
+                    cached_valid_urls.append(normalized)
+            cached_valid_urls = list(dict.fromkeys(cached_valid_urls))
+            logger.info(f"读取到上次缓存的 {len(cached_valid_urls)} 个有效URL（已规范化）")
         except Exception as e:
             logger.warning(f"读取有效URL缓存失败: {e}")
 
@@ -579,8 +684,12 @@ async def main():
         
         if not parsed_url.hostname:
             continue
-            
-        # 获取IP地址的前三段并添加.1
+
+        # 域名源直接保留；IP 源收敛到 x.x.x.1 作为网段扫描种子
+        if contains_domain(url):
+            x_urls.append(f"{parsed_url.scheme}://{parsed_url.hostname}" + (f":{parsed_url.port}" if parsed_url.port else ""))
+            continue
+
         ip_parts = parsed_url.hostname.split('.')
         if len(ip_parts) != 4:
             continue
@@ -700,42 +809,67 @@ async def main():
         connector=connector,
         timeout=timeout
     ) as session:
-        # 1. 检查URL有效性
+        # 1. 检查URL有效性，并剔除“接口通但流不可播”的僵尸源
         valid_urls = []
-        
-        # 如果有缓存，优先检测缓存的URL是否仍然有效
+        cached_channels = []
+
         if cached_valid_urls:
             logger.info("开始检测缓存中的URL...")
-            valid_urls = await check_urls(session, cached_valid_urls, semaphore)
-            
-        # 如果缓存中没有或者缓存失效导致有效URL太少（比如少于2个），则全量扫描
-        if len(valid_urls) < 2:
+            reachable = await check_urls(session, cached_valid_urls, semaphore)
+            reachable = list(dict.fromkeys(
+                normalize_iptv_api_url(u) or u for u in reachable
+            ))
+            logger.info(f"缓存中连通接口 {len(reachable)} 个，开始抽样验证是否可播...")
+            valid_urls, cached_channels = await filter_playable_api_urls(
+                session, reachable, semaphore, sample_timeout=min(CHANNEL_TIMEOUT, 10)
+            )
+
+        # 缓存里没有真正可播的接口时，强制全网段重扫，避免长期锁死在僵尸源上
+        # 注意：阈值用 1 而不是 2——可播源本身稀缺时，有 1 个真源也比误触发全量扫描更稳
+        if len(valid_urls) < 1:
             if cached_valid_urls:
-                logger.info("缓存的有效URL过少，重新进行全网段扫描...")
-            valid_urls = await check_urls(session, unique_urls, semaphore)
-            
-        # 将最新有效的URL保存到缓存文件
-        if valid_urls:
-            try:
-                with open("valid_ips.json", "w", encoding="utf-8") as f:
-                    json.dump(valid_urls, f, ensure_ascii=False, indent=4)
-            except Exception as e:
-                logger.warning(f"保存有效URL缓存失败: {e}")
-        
-        # 2. 获取所有频道信息
-        logger.info(f"开始从 {len(valid_urls)} 个有效URL中获取频道列表...")
-        tasks = []
-        for url in valid_urls:
-            task = asyncio.create_task(fetch_json(session, url, semaphore))
-            tasks.append(task)
-        json_results = await asyncio.gather(*tasks)
-        for sublist in json_results:
-            all_results.extend(sublist)
-        
+                logger.info(
+                    "缓存中没有可播接口（此前只检查 JSON 连通会导致假阳性），"
+                    "重新进行全网段扫描..."
+                )
+            scanned = await check_urls(session, unique_urls, semaphore)
+            scanned = list(dict.fromkeys(
+                normalize_iptv_api_url(u) or u for u in scanned
+            ))
+            logger.info(f"全量扫描连通接口 {len(scanned)} 个，开始抽样验证是否可播...")
+            valid_urls, cached_channels = await filter_playable_api_urls(
+                session, scanned, semaphore, sample_timeout=min(CHANNEL_TIMEOUT, 10)
+            )
+
+        # 将最新真正可播的URL保存到缓存文件（始终写规范化后的地址）
+        try:
+            with open("valid_ips.json", "w", encoding="utf-8") as f:
+                json.dump(valid_urls, f, ensure_ascii=False, indent=4)
+            logger.info(f"已更新可播接口缓存: {len(valid_urls)} 个")
+        except Exception as e:
+            logger.warning(f"保存有效URL缓存失败: {e}")
+
+        # 2. 获取所有频道信息（可播校验阶段已拉过列表则复用，避免重复请求）
+        if cached_channels:
+            all_results.extend(cached_channels)
+            logger.info(f"复用抽样阶段频道列表，共 {len(all_results)} 个频道")
+        else:
+            logger.info(f"开始从 {len(valid_urls)} 个有效URL中获取频道列表...")
+            tasks = []
+            for url in valid_urls:
+                task = asyncio.create_task(fetch_json(session, url, semaphore))
+                tasks.append(task)
+            json_results = await asyncio.gather(*tasks)
+            for sublist in json_results:
+                all_results.extend(sublist)
+
+        # 去重频道（同一频道可能来自多个接口）
+        all_results = list(dict.fromkeys(all_results))
+
         # 3. 更新总频道数
         total_count = len(all_results)
         logger.info(f"获取频道列表完成，共解析出 {total_count} 个频道")
-        
+
         # 4. 创建并执行频道检测任务
         logger.info("开始检测频道的可用性，这可能需要较长时间...")
         channel_tasks = []
@@ -743,7 +877,7 @@ async def main():
             channel_name, channel_url = result.split(',')
             task = asyncio.create_task(check_channel(session, channel_name, channel_url, channel_semaphore))
             channel_tasks.append(task)
-        
+
         # 等待所有频道检测任务完成
         await asyncio.gather(*channel_tasks)
 
