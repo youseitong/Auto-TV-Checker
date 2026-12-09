@@ -1,0 +1,57 @@
+name: 扫源逻辑测试
+
+on:
+  pull_request:
+  push:
+    branches:
+      - cursor/**
+  workflow_dispatch:
+
+jobs:
+  test-scan:
+    runs-on: ubuntu-latest
+    env:
+      CHECK_MODE: fast
+      SCAN_TIMEOUT: 5
+      CHANNEL_TIMEOUT: 20
+
+    steps:
+    - name: 检出代码
+      uses: actions/checkout@v4
+
+    - name: 设置 Python 环境
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.10'
+
+    - name: 安装依赖
+      run: |
+        python -m pip install --upgrade pip
+        pip install aiohttp
+
+    - name: 单元与抽样校验
+      run: python3 test_scan.py
+
+    - name: 端到端扫源（不推送）
+      run: |
+        python3 checklist.py
+        python3 - <<'PY'
+        import re
+        text = open("README.md", encoding="utf-8").read()
+        m = re.search(r"总频道: (\d+)个，有效(\d+)个，无效(\d+)个", text)
+        if not m:
+            raise SystemExit("README 中未找到扫源结果")
+        total, ok, bad = map(int, m.groups())
+        print(f"scan result: total={total} ok={ok} bad={bad}")
+        if ok <= 0:
+            raise SystemExit("扫源有效频道为 0，测试失败")
+        m3u = open("itvlist.m3u", encoding="utf-8").read()
+        channel_lines = [
+            line for line in m3u.splitlines()
+            if line.startswith("http://") and "example.com" not in line
+        ]
+        if not channel_lines:
+            raise SystemExit("itvlist.m3u 没有可用频道")
+        print(f"m3u channels: {len(channel_lines)}")
+        print("e2e ok")
+        PY
