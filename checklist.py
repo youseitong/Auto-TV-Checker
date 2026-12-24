@@ -884,22 +884,6 @@ async def main():
     # 对结果进行排序（先按频道名称排序,再按响应时间排序）
     results.sort(key=lambda x: (channel_key(x[0]), x[3] if len(x) > 3 else float('inf')))
 
-    # ===== 咪咕官方源注入：官方CDN流置于各频道首位（稳定不卡）=====
-    try:
-        from migu_source import migu_channels, clean_name
-        migu_list = migu_channels()
-        migu_entries = []
-        seen_migu = set()
-        for mg_name, mg_url, mg_group, mg_logo in migu_list:
-            cn = clean_name(mg_name)
-            if not cn or cn in seen_migu:
-                continue
-            seen_migu.add(cn)
-            migu_entries.append((cn, mg_url, None, 0.0))
-        results = migu_entries + results
-        print(f"咪咕官方源注入 {len(migu_entries)} 条（置于各频道首位）")
-    except Exception as e:
-        print(f"咪咕源获取失败(不影响扫描结果): {e}")
 
     result_counter = 9  # 每个频道最多个数
 
